@@ -1719,6 +1719,29 @@ def _get_brand_registry():
 def list_brands():
     return {"brands": _get_brand_registry().list_brands()}
 
+@app.get("/api/brands/registry")
+def get_central_channel_registry(channel_id: Optional[int] = None):
+    return {"channels": _get_brand_registry().get_central_channel_registry(channel_id=channel_id)}
+
+@app.get("/api/brands/readiness-matrix")
+def get_multichannel_readiness_matrix():
+    return {"matrix": _get_brand_registry().get_multichannel_readiness_matrix()}
+
+@app.post("/api/brands/register-channel")
+def register_editorial_channel(payload: Dict[str, Any]):
+    try:
+        return _get_brand_registry().register_editorial_channel(
+            channel_id=int(payload["channel_id"]),
+            brand_name=str(payload["brand_name"]),
+            editorial_category=str(payload["editorial_category"]),
+            audience=str(payload.get("audience", "Público geral")),
+            narration_tone=str(payload.get("narration_tone", "Claro e objetivo")),
+            color_palette=payload.get("color_palette") or ["#111827", "#3B82F6", "#FFFFFF"],
+            proposed_handle=payload.get("proposed_handle"),
+        )
+    except (KeyError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
 @app.get("/api/brands/check-handle")
 def check_brand_handle(handle: str):
     return _get_brand_registry().check_handle_availability(handle)

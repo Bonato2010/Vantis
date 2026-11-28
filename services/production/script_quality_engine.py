@@ -7,6 +7,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from services.production.asset_intelligence import VERIFIED_LICENSE_STATUSES
+from services.media_processing.tts_engine import ACTIVE_PT_BR_VOICES, DEFAULT_CHANNEL_VOICES
 
 VALID_CLASSIFICATIONS = (
     "EDITORIALLY_READY",
@@ -15,6 +16,59 @@ VALID_CLASSIFICATIONS = (
     "REFERENCE_INSUFFICIENT",
     "BLOCKED",
 )
+
+# Regras editoriais específicas por canal (Fase 27 — sem regra única genérica)
+CHANNEL_EDITORIAL_RULES: Dict[int, Dict[str, Any]] = {
+    1: {
+        "brand_name": "Zona de Jogo",
+        "category": "Futebol",
+        "requires_sources": True,
+        "forbidden_terms": ["milagre garantido", "sem fonte", "boato inventado"],
+        "required_elements": ["contexto esportivo/tático ou histórico"],
+        "min_words": 45,
+        "max_words": 175,
+        "description": "Curiosidades, histórias de jogadores/clubes, momentos históricos e estatísticas verificáveis.",
+    },
+    2: {
+        "brand_name": "Dossiê Oculto",
+        "category": "Mistério",
+        "requires_sources": True,
+        "forbidden_terms": ["gore", "sangue explícito", "culpado sem prova", "sensacionalismo"],
+        "fact_hypothesis_separation": True,
+        "min_words": 45,
+        "max_words": 175,
+        "description": "Mistérios históricos, casos documentados, fenômenos inexplicados e investigações separando fato de hipótese.",
+    },
+    3: {
+        "brand_name": "Caos em 60s",
+        "category": "Humor",
+        "requires_sources": False,
+        "forbidden_terms": ["ofensa gratuita", "humilhação", "conteúdo protegido de terceiros"],
+        "requires_punchline_structure": True,
+        "min_words": 40,
+        "max_words": 170,
+        "description": "Situações absurdas, humor cotidiano, narrativas rápidas com setup e quebra de expectativa.",
+    },
+    4: {
+        "brand_name": "Horizonte Cósmico",
+        "category": "Ciência",
+        "requires_sources": True,
+        "forbidden_terms": ["cura milagrosa", "terra plana comprovada", "energia quântica mística"],
+        "min_words": 45,
+        "max_words": 175,
+        "description": "Astronomia, física, biologia, tecnologia e descobertas preservando rigor e precisão científica.",
+    },
+    5: {
+        "brand_name": "Modo Ascensão",
+        "category": "Produtividade",
+        "requires_sources": False,
+        "forbidden_terms": ["fique rico rápido", "fórmula mágica", "sucesso garantido sem esforço", "milagre financeiro"],
+        "requires_actionable_step": True,
+        "min_words": 45,
+        "max_words": 170,
+        "description": "Disciplina, organização, hábitos, gestão do tempo e estratégias práticas sem promessas irreais.",
+    },
+}
 
 # Fatos editoriais verificáveis para os 10 temas do piloto (sem invenção ou sensacionalismo)
 CURATED_TOPIC_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
@@ -243,7 +297,60 @@ class EditorialValidator:
         (r"\bplaceholder\b", re.IGNORECASE),
     )
 
-    def validate_package(self, pkg_row: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _ngrams(text: str, n: int = 3) -> set:
+        tokens = re.findall(r"[a-zA-ZÀ-ú0-9]+", (text or "").lower())
+        if len(tokens) < n:
+            return set(tokens)
+        return {" ".join(tokens[i : i + n]) for i in range(len(tokens) - n + 1)}
+
+    @classmethod
+    def check_cross_channel_repetition(
+        cls,
+        narration: str,
+        channel_id: int,
+        peer_packages: Optional[List[Dict[str, Any]]] = None,
+        threshold: float = 0.65,
+    ) -> Dict[str, Any]:
+        """Detecta sobreposição lexical excessiva entre canais distintos."""
+        if not peer_packages or not narration.strip():
+            return {"repeated": False, "max_similarity": 0.0, "matched_channel_id": None}
+        base_grams = cls._ngrams(narration, 3)
+        if not base_grams:
+            return {"repeated": False, "max_similarity": 0.0, "matched_channel_id": None}
+
+        max_sim = 0.0
+        matched_ch = None
+        for peer in peer_packages:
+            p_ch = int(peer.get("channel_id") or 0)
+            if p_ch == channel_id:
+                continue
+            p_pkg = peer.get("package") or {}
+            p_narr = str(
+                (p_pkg.get("audio_plan") or {}).get("narration_text")
+                or (p_pkg.get("script") or {}).get("full_narration")
+                or ""
+            ).strip()
+            p_grams = cls._ngrams(p_narr, 3)
+            if not p_grams:
+                continue
+            union = len(base_grams | p_grams)
+            sim = len(base_grams & p_grams) / union if union else 0.0
+            if sim > max_sim:
+                max_sim = sim
+                matched_ch = p_ch
+
+        return {
+            "repeated": max_sim >= threshold,
+            "max_similarity": round(max_sim, 3),
+            "matched_channel_id": matched_ch,
+        }
+
+    def validate_package(
+        self,
+        pkg_row: Dict[str, Any],
+        peer_packages: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
         content = pkg_row.get("package") or {}
         script = content.get("script") or {}
         av = content.get("audiovisual_plan") or {}
@@ -251,6 +358,8 @@ class EditorialValidator:
         scenes = av.get("scenes") or []
         channel_id = int(pkg_row.get("channel_id") or 0)
         target_dur = float(pkg_row.get("target_duration_sec") or 35.0)
+        theme = str(pkg_row.get("theme") or "").strip()
+        ch_rules = CHANNEL_EDITORIAL_RULES.get(channel_id, {})
 
         failures: List[str] = []
         warnings: List[str] = []
@@ -277,33 +386,84 @@ class EditorialValidator:
         if rep_match:
             failures.append(f"Repetição acidental detectada: '{rep_match.group(0)}'.")
 
-        # 4. Coerência entre roteiro e cenas
+        # 4. Qualidade do título e clareza da introdução (gancho)
+        checks["title_quality"] = 10 <= len(theme) <= 110 and not theme.isupper()
+        if not checks["title_quality"]:
+            failures.append("Título/tema fora do padrão de legibilidade (10–110 chars, sem caixa alta integral).")
+
+        hook_text = str(script.get("hook") or "").strip()
+        checks["hook_clarity"] = 20 <= len(hook_text) <= 280
+        if not checks["hook_clarity"]:
+            failures.append("Gancho inicial (hook) ausente ou desproporcional para abertura em 3s.")
+
+        # 5. Coerência entre roteiro e cenas + correspondência narração/imagem
         checks["script_scene_coherence"] = len(scenes) >= 4 and all(
             bool(str(s.get("visual_description") or "").strip()) for s in scenes
         )
         if not checks["script_scene_coherence"]:
             failures.append("Plano audiovisual sem cenas suficientes ou sem descrição visual.")
 
-        # 5. Duração estimada compatível
+        checks["narration_image_alignment"] = len(scenes) >= 4 and all(
+            bool(str(s.get("visual_description") or "").strip())
+            and (bool(s.get("media_requirements")) or bool(s.get("stage")))
+            for s in scenes
+        )
+        if not checks["narration_image_alignment"]:
+            failures.append("Cenas sem correspondência estruturada com etapas da narração.")
+
+        # 6. Duração estimada e ritmo narrativo
         scene_sum = sum(float(s.get("estimated_duration_sec") or 0.0) for s in scenes)
         checks["duration_compatible"] = 10.0 <= scene_sum <= 65.0 and abs(scene_sum - target_dur) <= 10.0
         if not checks["duration_compatible"]:
             failures.append(f"Duração das cenas ({scene_sum:.1f}s) incompatível com alvo ({target_dur:.1f}s).")
 
-        # 6. Fontes registradas quando necessárias (Canais 1, 2, 4)
+        word_count = len(narration.split())
+        min_w = int(ch_rules.get("min_words", 35))
+        max_w = int(ch_rules.get("max_words", 190))
+        checks["narrative_rhythm"] = min_w <= word_count <= max_w
+        if not checks["narrative_rhythm"]:
+            warnings.append(f"Ritmo de fala fora da faixa ideal do canal ({word_count} palavras; ideal {min_w}–{max_w}).")
+
+        # 7. Qualidade das legendas e Voz TTS válida
+        checks["subtitle_quality"] = "{" not in narration and "}" not in narration and len(narration.split()) >= 15
+        if not checks["subtitle_quality"]:
+            failures.append("Texto de narração contém marcações incompatíveis com geração de legendas .ass.")
+
+        expected_voice = (DEFAULT_CHANNEL_VOICES.get(channel_id) or {}).get("voice")
+        pkg_voice = str(audio.get("tts_voice") or audio.get("voice") or expected_voice or "").strip()
+        checks["tts_voice_valid"] = (not pkg_voice) or (pkg_voice in ACTIVE_PT_BR_VOICES)
+        if not checks["tts_voice_valid"]:
+            failures.append(f"Voz TTS '{pkg_voice}' não está na lista de vozes pt-BR ativas.")
+
+        # 8. Fontes registradas quando necessárias (Canais 1, 2, 4)
         sources = script.get("sources") or []
-        requires_sources = channel_id in (1, 2, 4)
+        requires_sources = bool(ch_rules.get("requires_sources", channel_id in (1, 2, 4)))
         checks["sources_verified_when_required"] = (not requires_sources) or len(sources) > 0
         if not checks["sources_verified_when_required"]:
             failures.append(f"Canal {channel_id} exige fontes ou referência registrada no roteiro.")
 
-        # 7. Assets atribuídos ou pendências identificadas
+        # 9. Regras específicas do canal (proibições e critérios individuais)
+        lower_text = combined_text.lower()
+        forbidden = [term for term in ch_rules.get("forbidden_terms", []) if term.lower() in lower_text]
+        checks["channel_specific_rules"] = len(forbidden) == 0
+        if forbidden:
+            failures.append(f"Violação das diretrizes do canal {channel_id}: termos proibidos encontrados ({forbidden}).")
+
+        # 10. Repetição entre canais
+        rep_check = self.check_cross_channel_repetition(narration, channel_id, peer_packages=peer_packages)
+        checks["no_cross_channel_repetition"] = not rep_check["repeated"]
+        if rep_check["repeated"]:
+            failures.append(
+                f"Repetição excessiva entre canais detectada (similaridade {rep_check['max_similarity']} com canal {rep_check['matched_channel_id']})."
+            )
+
+        # 11. Assets atribuídos ou pendências identificadas
         needed_scenes = [s.get("scene_index") for s in scenes if s.get("media_asset_status") != "ASSET_READY" or not s.get("asset_path")]
         checks["all_assets_assigned"] = len(needed_scenes) == 0 and len(scenes) > 0
         if not checks["all_assets_assigned"]:
             warnings.append(f"{len(needed_scenes)} cena(s) ainda aguardando mídia verificável (ASSET_NEEDED): {needed_scenes}.")
 
-        # 8. Direitos de utilização verificados
+        # 12. Direitos de utilização verificados
         unverified_licenses = [
             s.get("scene_index") for s in scenes
             if s.get("asset_path") and s.get("license_status") not in VERIFIED_LICENSE_STATUSES
@@ -312,7 +472,7 @@ class EditorialValidator:
         if unverified_licenses:
             failures.append(f"Cenas com mídia sem licença verificada (LICENSE_UNVERIFIED/RESTRICTED): {unverified_licenses}.")
 
-        # 9. Adequação ao canal e isolamento de memória
+        # 13. Adequação ao canal e isolamento de memória
         mems = content.get("applied_memories") or []
         cross_channel = [m for m in mems if m.get("origin_channel_id") not in (None, channel_id)]
         checks["channel_isolation_and_fit"] = len(cross_channel) == 0
@@ -324,11 +484,18 @@ class EditorialValidator:
             checks["complete_script_no_none"]
             and checks["no_placeholders"]
             and checks["no_accidental_repetitions"]
+            and checks["title_quality"]
+            and checks["hook_clarity"]
             and checks["script_scene_coherence"]
+            and checks["narration_image_alignment"]
             and checks["duration_compatible"]
+            and checks["subtitle_quality"]
+            and checks["tts_voice_valid"]
+            and checks["channel_specific_rules"]
+            and checks["no_cross_channel_repetition"]
             and checks["channel_isolation_and_fit"]
         )
-        if not checks["usage_rights_verified"] or not checks["channel_isolation_and_fit"]:
+        if not checks["usage_rights_verified"] or not checks["channel_isolation_and_fit"] or not checks["channel_specific_rules"]:
             classification = "BLOCKED"
         elif not checks["sources_verified_when_required"]:
             classification = "REFERENCE_INSUFFICIENT"
@@ -346,11 +513,14 @@ class EditorialValidator:
         return {
             "package_id": pkg_row.get("id"),
             "version": pkg_row.get("version", 1),
+            "channel_id": channel_id,
+            "brand_name": ch_rules.get("brand_name"),
             "classification": classification,
             "quality_score": score,
             "passed": classification == "EDITORIALLY_READY",
             "checks": checks,
             "failures": failures,
             "warnings": warnings,
-            "score_note": "Pontuação explicável baseada em critérios técnicos/editoriais; não substitui revisão humana.",
+            "cross_channel_similarity": rep_check,
+            "score_note": "Pontuação explicável baseada em critérios técnicos/editoriais específicos do canal; não substitui revisão humana.",
         }

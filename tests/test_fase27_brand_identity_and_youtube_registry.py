@@ -110,6 +110,93 @@ class TestFase27BrandIdentityAndYouTubeRegistry(unittest.TestCase):
         self.assertEqual(r_oauth.status_code, 200)
         self.assertEqual(r_oauth.json()["oauth_status"], "OAUTH_DISCONNECTED")
 
+        r_reg = client.get("/api/brands/registry")
+        self.assertEqual(r_reg.status_code, 200)
+        self.assertEqual(len(r_reg.json()["channels"]), 5)
+
+        r_mat = client.get("/api/brands/readiness-matrix")
+        self.assertEqual(r_mat.status_code, 200)
+        self.assertEqual(len(r_mat.json()["matrix"]), 5)
+
+    def test_06_central_channel_registry_and_extensibility(self):
+        registry = self.reg.get_central_channel_registry()
+        self.assertEqual(len(registry), 5)
+        for ch in registry:
+            self.assertEqual(ch["language_code"], "pt-BR")
+            self.assertTrue(ch["tts_config"]["is_active_voice"])
+            self.assertTrue(ch["configuration_status"]["editorial_channel_internal"])
+            self.assertTrue(ch["configuration_status"]["configured_in_vantis"])
+            self.assertFalse(ch["configuration_status"]["external_youtube_channel_exists"])
+            self.assertFalse(ch["configuration_status"]["oauth_account_authenticated"])
+            self.assertFalse(ch["configuration_status"]["published_channel_active"])
+
+        # Extensibilidade: registrar 6º canal sem reescrever pipeline
+        new_ch = self.reg.register_editorial_channel(
+            channel_id=6,
+            brand_name="Pulso Tech",
+            editorial_category="Tecnologia",
+            audience="Entusiastas de tecnologia",
+            narration_tone="Analítico e dinâmico",
+            color_palette=["#090D16", "#06B6D4", "#FFFFFF"],
+        )
+        self.assertEqual(new_ch["brand_name"], "Pulso Tech")
+        self.assertEqual(len(self.reg.get_central_channel_registry()), 6)
+
+    def test_07_multichannel_readiness_matrix_reflects_real_state(self):
+        self.eng.generate_package(channel_id=1, theme="A regra esquecida do impedimento que decidiu uma semifinal")
+        matrix = self.reg.get_multichannel_readiness_matrix()
+        self.assertEqual(len(matrix), 5)
+        ch1 = next(m for m in matrix if m["channel_id"] == 1)
+        ch3 = next(m for m in matrix if m["channel_id"] == 3)
+        self.assertEqual(ch1["packages_count"], 1)
+        self.assertEqual(ch1["scripts_available"], 1)
+        self.assertGreater(ch1["assets_missing"], 0)
+        self.assertIn("OAuth do YouTube desconectado (OAUTH_DISCONNECTED).", ch1["blockers"])
+        self.assertEqual(ch3["packages_count"], 0)
+        self.assertIn("Nenhum pacote editorial criado para este canal.", ch3["blockers"])
+
+    def test_08_channel_specific_editorial_rules_and_cross_channel_repetition(self):
+        from services.production.script_quality_engine import EditorialValidator
+
+        pkg5 = self.eng.generate_package(channel_id=5, theme="Como organizar sua rotina matinal com foco")
+        # Violação de regra específica do Canal 5 (promessa irreal)
+        self.eng.update_package_manual(
+            pkg5["id"],
+            {"script": {"hook": "Descubra como fique rico rápido com essa fórmula mágica garantida!"}}
+        )
+        rep5 = self.eng.validate_package_and_store(pkg5["id"])
+        self.assertFalse(rep5["checks"]["channel_specific_rules"])
+        self.assertEqual(rep5["classification"], "BLOCKED")
+
+        # Repetição entre canais distintos deve ser detectada
+        pkg1 = self.eng.generate_package(channel_id=1, theme="Por que goleiros mudaram o posicionamento nos pênaltis modernos")
+        pkg2 = self.eng.generate_package(channel_id=2, theme="O detalhe cronológico que revelou a contradição de um álibi real")
+        same_text = pkg1["package"]["script"]["full_narration"]
+        self.eng.update_package_manual(pkg2["id"], {"script": {"full_narration": same_text}, "audio_plan": {"narration_text": same_text}})
+        pkg2_reloaded = self.eng.get_package(pkg2["id"])
+        rep_cross = EditorialValidator().validate_package(pkg2_reloaded, peer_packages=[pkg1])
+        self.assertFalse(rep_cross["checks"]["no_cross_channel_repetition"])
+
+    def test_09_approval_linked_to_script_version_and_invalidation_on_edit(self):
+        pkg = self.eng.generate_package(channel_id=4, theme="Por que o céu noturno é escuro mesmo com bilhões de estrelas")
+        approved = self.eng.transition_status(pkg["id"], "APPROVED_FOR_PRODUCTION", reason="Aprovado v1")
+        self.assertEqual(approved["status"], "APPROVED_FOR_PRODUCTION")
+        self.assertIsNotNone(approved["package"]["production_checklist"].get("approved_script_hash"))
+
+        # Alteração no roteiro deve invalidar a aprovação antiga automaticamente
+        edited = self.eng.update_package_manual(
+            pkg["id"],
+            {"script": {"hook": "Novo gancho editado manualmente após revisão para testar invalidação."}},
+            note="Ajuste de gancho",
+        )
+        self.assertEqual(edited["status"], "READY_FOR_REVIEW")
+        self.assertIsNone(edited["package"]["production_checklist"].get("approved_script_hash"))
+        self.assertTrue(edited["package"]["production_checklist"].get("previous_approval_invalidated"))
+
+        # Não pode transitar para READY_TO_PUBLISH sem aprovação atual e render aprovado
+        with self.assertRaises(ValueError):
+            self.eng.transition_status(pkg["id"], "READY_TO_PUBLISH")
+
 
 if __name__ == "__main__":
     unittest.main()

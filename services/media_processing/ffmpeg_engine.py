@@ -33,11 +33,13 @@ class FFmpegEngine:
         if winget_path.exists():
             return str(winget_path)
 
-        # 3. Busca recursiva no AppData
+        # 3. Busca focada apenas na pasta WinGet (evita varrer todo AppData/Local)
         appdata_local = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\jcvse\AppData\Local"))
-        matches = list(appdata_local.glob("**/ffmpeg.exe"))
-        if matches:
-            return str(matches[0])
+        winget_dir = appdata_local / "Microsoft" / "WinGet" / "Packages"
+        if winget_dir.exists():
+            matches = list(winget_dir.glob("*FFmpeg*/**/ffmpeg.exe"))
+            if matches:
+                return str(matches[0])
 
         return None
 

@@ -5,6 +5,7 @@ completos de produção (Conceito, Roteiro Original, Plano Audiovisual com ASSET
 Plano de Áudio e Checklist) com versionamento e máquina de estados explícita.
 """
 
+import hashlib
 import json
 import sqlite3
 import sys
@@ -28,12 +29,38 @@ PRODUCTION_STATES = (
     "READY_FOR_REVIEW",
     "CHANGES_REQUESTED",
     "APPROVED_FOR_PRODUCTION",
+    "APPROVED_AFTER_REVIEW",
+    "RENDERED",
+    "READY_TO_PUBLISH",
     "REJECTED",
     "PRODUCTION_IN_PROGRESS",
     "COMPLETED",
     "BLOCKED",
     "FAILED",
 )
+
+APPROVED_STATES = (
+    "APPROVED_FOR_PRODUCTION",
+    "APPROVED_AFTER_REVIEW",
+    "RENDERED",
+    "READY_TO_PUBLISH",
+    "COMPLETED",
+)
+
+
+def compute_script_hash(package_content: Dict[str, Any]) -> str:
+    """Gera hash SHA256 determinístico do roteiro e narração para vincular aprovações à versão."""
+    script = package_content.get("script") or {}
+    audio = package_content.get("audio_plan") or {}
+    payload = json.dumps(
+        {
+            "script": {k: script.get(k) for k in ("hook", "context", "development", "climax", "closing", "cta", "full_narration")},
+            "narration_text": audio.get("narration_text"),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 # 5 identidades editoriais independentes preservando canais reais do banco
 CHANNEL_IDENTITIES: Dict[int, Dict[str, Any]] = {
@@ -493,21 +520,46 @@ class EditorialProductionEngine:
         if not pkg:
             raise ValueError(f"Pacote {package_id} não encontrado.")
         content = pkg["package"]
+        old_hash = compute_script_hash(content)
         for section in ("concept", "script", "audiovisual_plan", "audio_plan", "production_checklist"):
             if section in updates and isinstance(updates[section], dict):
                 content[section].update(updates[section])
+        new_hash = compute_script_hash(content)
         history = pkg["version_history"]
-        history.append({
-            "version": pkg["version"],
-            "status": pkg["status"],
-            "action": "MANUAL_EDIT",
-            "note": note,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+        new_status = pkg["status"]
+
+        # Alteração relevante no roteiro invalida aprovações antigas automaticamente
+        script_or_av_changed = (old_hash != new_hash) or ("audiovisual_plan" in updates)
+        if script_or_av_changed and pkg["status"] in APPROVED_STATES:
+            new_status = "READY_FOR_REVIEW"
+            checklist = content.setdefault("production_checklist", {})
+            checklist["previous_approval_invalidated"] = True
+            checklist["approved_script_hash"] = None
+            checklist["approved_script_version"] = None
+            checklist["current_state"] = new_status
+            history.append({
+                "version": pkg["version"],
+                "from_status": pkg["status"],
+                "to_status": new_status,
+                "action": "APPROVAL_INVALIDATED_BY_SCRIPT_CHANGE",
+                "note": f"Aprovação anterior invalidada devido à alteração do roteiro/plano ({note}).",
+                "previous_script_hash": old_hash,
+                "new_script_hash": new_hash,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+        else:
+            history.append({
+                "version": pkg["version"],
+                "status": pkg["status"],
+                "action": "MANUAL_EDIT",
+                "note": note,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+
         with self._get_conn() as conn:
             conn.execute(
-                "UPDATE editorial_production_packages SET package_json = ?, version_history_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (json.dumps(content, ensure_ascii=False), json.dumps(history, ensure_ascii=False), package_id),
+                "UPDATE editorial_production_packages SET status = ?, package_json = ?, version_history_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (new_status, json.dumps(content, ensure_ascii=False), json.dumps(history, ensure_ascii=False), package_id),
             )
             conn.commit()
         return self.get_package(package_id)
@@ -569,15 +621,37 @@ class EditorialProductionEngine:
         pkg = self.get_package(package_id)
         if not pkg:
             raise ValueError(f"Pacote {package_id} não encontrado.")
+        content = pkg["package"]
+        script_hash = compute_script_hash(content)
+
+        if new_status == "READY_TO_PUBLISH":
+            # Exige que a versão atual do roteiro tenha sido aprovada e haja render físico aprovado
+            checklist = content.get("production_checklist") or {}
+            if checklist.get("approved_script_hash") != script_hash:
+                raise ValueError("Roteiro foi alterado após aprovação ou não possui aprovação vinculada à versão atual.")
+            with self._get_conn() as conn:
+                rj = conn.execute(
+                    "SELECT status FROM render_jobs WHERE package_id = ? AND status IN ('APPROVED_AFTER_REVIEW', 'COMPLETED') ORDER BY id DESC LIMIT 1",
+                    (package_id,),
+                ).fetchone()
+            if not rj:
+                raise ValueError(f"Pacote #{package_id} não possui vídeo renderizado e aprovado após revisão (APPROVED_AFTER_REVIEW).")
+
+        if new_status in ("APPROVED_FOR_PRODUCTION", "APPROVED_AFTER_REVIEW"):
+            checklist = content.setdefault("production_checklist", {})
+            checklist["approved_script_version"] = pkg["version"]
+            checklist["approved_script_hash"] = script_hash
+            checklist["previous_approval_invalidated"] = False
+
         hist = pkg["version_history"]
         hist.append({
             "version": pkg["version"],
             "from_status": pkg["status"],
             "to_status": new_status,
+            "script_hash": script_hash,
             "reason": reason,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
-        content = pkg["package"]
         content["production_checklist"]["current_state"] = new_status
         with self._get_conn() as conn:
             conn.execute(
@@ -588,11 +662,12 @@ class EditorialProductionEngine:
         return self.get_package(package_id)
 
     def validate_package_and_store(self, package_id: int) -> Dict[str, Any]:
-        """Executa Validador Editorial Automático e persiste relatório explicável."""
+        """Executa Validador Editorial Automático (incluindo checagem entre canais) e persiste relatório explicável."""
         pkg = self.get_package(package_id)
         if not pkg:
             raise ValueError(f"Pacote {package_id} não encontrado.")
-        report = EditorialValidator().validate_package(pkg)
+        peers = [p for p in self.list_packages(limit=50) if int(p["channel_id"]) != int(pkg["channel_id"])]
+        report = EditorialValidator().validate_package(pkg, peer_packages=peers)
         with self._get_conn() as conn:
             cur = conn.cursor()
             cur.execute(
