@@ -11,7 +11,11 @@ from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from services.media_processing.ffmpeg_engine import FFmpegEngine
+from services.media_processing.tts_engine import ACTIVE_PT_BR_VOICES, DEFAULT_CHANNEL_VOICES
+from services.production.asset_intelligence import VERIFIED_LICENSE_STATUSES
 from services.production.editorial_production_engine import CHANNEL_IDENTITIES, EditorialProductionEngine
+from services.production.script_quality_engine import CHANNEL_EDITORIAL_RULES
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -207,6 +211,234 @@ class BrandRegistryService:
         with self._get_conn() as conn:
             r = conn.execute("SELECT * FROM channel_brands WHERE channel_id = ?", (int(channel_id),)).fetchone()
         return self._row_to_dict(r) if r else None
+
+    def get_central_channel_registry(self, channel_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Retorna o Registro Central consolidado dos canais com fonte única de verdade."""
+        brands = [self.get_brand(channel_id)] if channel_id is not None else self.list_brands()
+        registry: List[Dict[str, Any]] = []
+        for b in brands:
+            if not b:
+                continue
+            ch_id = int(b["channel_id"])
+            ident = CHANNEL_IDENTITIES.get(ch_id, {})
+            rules = CHANNEL_EDITORIAL_RULES.get(ch_id, {})
+            tts_cfg = DEFAULT_CHANNEL_VOICES.get(ch_id, {"voice": "pt-BR-AntonioNeural", "rate": "+0%", "pitch": "+0Hz"})
+            ed_ident = b.get("editorial_identity") or ident
+            branding = b.get("branding_config") or {}
+            registry.append({
+                "channel_id": ch_id,
+                "brand_name": b["brand_name"],
+                "editorial_category": b["editorial_category"],
+                "legacy_channel_name": b["legacy_channel_name"],
+                "description": rules.get("description") or ed_ident.get("narrative_structure") or "",
+                "audience": ed_ident.get("audience") or "",
+                "language_code": "pt-BR",
+                "language_style": ed_ident.get("language") or "pt-BR",
+                "narration_tone": ed_ident.get("narration_tone") or "",
+                "narrative_style": ed_ident.get("narrative_structure") or "",
+                "rhythm": ed_ident.get("rhythm") or "",
+                "visual_identity": branding,
+                "color_palette": branding.get("color_palette") or [],
+                "script_rules": {
+                    "requires_sources": rules.get("requires_sources", ch_id in (1, 2, 4)),
+                    "forbidden_terms": rules.get("forbidden_terms", []),
+                    "min_words": rules.get("min_words", 40),
+                    "max_words": rules.get("max_words", 175),
+                },
+                "image_selection_rules": {
+                    "visual_style": ed_ident.get("visual_style") or "",
+                    "verified_licenses_only": True,
+                    "allowed_licenses": list(VERIFIED_LICENSE_STATUSES),
+                },
+                "tts_config": {
+                    **tts_cfg,
+                    "is_active_voice": tts_cfg.get("voice") in ACTIVE_PT_BR_VOICES,
+                },
+                "subtitle_config": {
+                    "format": "ASS",
+                    "safe_zone": "bottom_center_9_16",
+                    "high_contrast": True,
+                },
+                "quality_criteria": ed_ident.get("quality_criteria") or [],
+                "configuration_status": {
+                    "editorial_channel_internal": True,
+                    "configured_in_vantis": True,
+                    "external_youtube_channel_exists": bool(b.get("youtube_channel_id")),
+                    "oauth_account_authenticated": b.get("oauth_status") == "OAUTH_CONNECTED",
+                    "published_channel_active": b.get("channel_status") == "READY_FOR_UPLOAD",
+                    "channel_status": b.get("channel_status"),
+                    "oauth_status": b.get("oauth_status"),
+                },
+            })
+        return registry
+
+    def register_editorial_channel(
+        self,
+        channel_id: int,
+        brand_name: str,
+        editorial_category: str,
+        audience: str,
+        narration_tone: str,
+        color_palette: List[str],
+        proposed_handle: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Registra um novo canal editorial no Registro Central sem exigir alterações no pipeline."""
+        if int(channel_id) <= 0:
+            raise ValueError("channel_id deve ser um inteiro positivo.")
+        if self.get_brand(channel_id):
+            raise ValueError(f"Canal editorial {channel_id} já registrado.")
+        branding_cfg = {
+            "logo_path": None, "logo_status": "PENDING_DESIGN",
+            "avatar_path": None, "avatar_status": "PENDING_DESIGN",
+            "banner_path": None, "banner_status": "PENDING_DESIGN",
+            "color_palette": color_palette or ["#111827", "#3B82F6", "#FFFFFF"],
+            "typography": "Inter Bold",
+            "visual_approval_status": "PENDING_HUMAN_APPROVAL",
+        }
+        ed_ident = {
+            "channel_id": int(channel_id),
+            "name": brand_name,
+            "niche": editorial_category.lower().replace(" ", "_"),
+            "audience": audience,
+            "narration_tone": narration_tone,
+            "language": "pt-BR",
+        }
+        handle_hint = proposed_handle or f"@{brand_name.lower().replace(' ', '')}"
+        with self._get_conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO channel_brands (
+                    channel_id, brand_name, editorial_category, legacy_channel_name,
+                    youtube_channel_id, youtube_handle, youtube_url,
+                    name_availability_status, channel_status, oauth_status,
+                    branding_config_json, editorial_identity_json, pending_actions_json, next_step
+                ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, 'AVAILABILITY_UNVERIFIED', 'CHANNEL_NOT_CREATED', 'OAUTH_DISCONNECTED', ?, ?, ?, ?)
+                """,
+                (
+                    int(channel_id),
+                    brand_name.strip(),
+                    editorial_category.strip(),
+                    brand_name.strip(),
+                    json.dumps(branding_cfg, ensure_ascii=False),
+                    json.dumps(ed_ident, ensure_ascii=False),
+                    json.dumps([f"Confirmar handle {handle_hint} e criar canal no YouTube Studio"], ensure_ascii=False),
+                    "Criar canal manualmente no YouTube e registrar Channel ID real.",
+                ),
+            )
+            conn.commit()
+        return self.get_brand(channel_id)
+
+    def get_multichannel_readiness_matrix(self) -> List[Dict[str, Any]]:
+        """Gera a matriz real de prontidão multicanal consultando DB e binários locais sem inventar dados."""
+        registry = self.get_central_channel_registry()
+        ffmpeg_ok = FFmpegEngine().available
+        eng = EditorialProductionEngine(db_path=self.db_path)
+        matrix: List[Dict[str, Any]] = []
+
+        with self._get_conn() as conn:
+            for ch in registry:
+                ch_id = int(ch["channel_id"])
+                pkgs = eng.list_packages(channel_id=ch_id, limit=50)
+                scripts_avail = sum(
+                    1 for p in pkgs
+                    if (p.get("package") or {}).get("script", {}).get("full_narration")
+                )
+
+                all_assets_rows = conn.execute(
+                    "SELECT id, license_status, validation_status, file_path, authorized_channels_json FROM production_assets"
+                ).fetchall()
+                assets_rows = []
+                for a in all_assets_rows:
+                    try:
+                        auth_chs = json.loads(a["authorized_channels_json"] or "[]")
+                    except Exception:
+                        auth_chs = []
+                    if ch_id in auth_chs:
+                        assets_rows.append(a)
+
+                # Contabiliza assets presentes e ausentes nos pacotes do canal
+                assets_present = 0
+                assets_missing = 0
+                verified_licenses = 0
+                for p in pkgs:
+                    scenes = ((p.get("package") or {}).get("audiovisual_plan") or {}).get("scenes") or []
+                    for sc in scenes:
+                        if sc.get("media_asset_status") == "ASSET_READY" and sc.get("asset_path"):
+                            assets_present += 1
+                            if sc.get("license_status") in VERIFIED_LICENSE_STATUSES:
+                                verified_licenses += 1
+                        else:
+                            assets_missing += 1
+
+                # Se não houver cenas associadas ainda, reporta ativos brutos da biblioteca do canal
+                if assets_present == 0 and assets_missing == 0 and assets_rows:
+                    assets_present = sum(1 for a in assets_rows if a["validation_status"] == "VALID")
+                    verified_licenses = sum(1 for a in assets_rows if a["license_status"] in VERIFIED_LICENSE_STATUSES)
+
+                renders = conn.execute(
+                    "SELECT id, package_id, status, output_mp4_path, duration_sec FROM render_jobs WHERE channel_id = ? ORDER BY id DESC",
+                    (ch_id,),
+                ).fetchall()
+                render_list = [dict(r) for r in renders]
+
+                latest_val = None
+                if pkgs:
+                    latest_val = eng.get_latest_validation_report(int(pkgs[0]["id"]))
+
+                approved_pkgs = [p for p in pkgs if p["status"] in ("APPROVED_FOR_PRODUCTION", "APPROVED_AFTER_REVIEW", "READY_TO_PUBLISH", "COMPLETED")]
+                pending_review_pkgs = [p for p in pkgs if p["status"] == "READY_FOR_REVIEW"]
+
+                blockers: List[str] = []
+                if not pkgs:
+                    blockers.append("Nenhum pacote editorial criado para este canal.")
+                if assets_missing > 0:
+                    blockers.append(f"{assets_missing} cena(s) sem asset verificado (ASSET_NEEDED).")
+                if not ffmpeg_ok:
+                    blockers.append("Binário FFmpeg não encontrado no PATH do host atual.")
+                if not ch["configuration_status"]["external_youtube_channel_exists"]:
+                    blockers.append("Canal real do YouTube não criado/registrado (youtube_channel_id = NULL).")
+                if not ch["configuration_status"]["oauth_account_authenticated"]:
+                    blockers.append("OAuth do YouTube desconectado (OAUTH_DISCONNECTED).")
+
+                matrix.append({
+                    "channel_id": ch_id,
+                    "brand_name": ch["brand_name"],
+                    "editorial_category": ch["editorial_category"],
+                    "legacy_channel_name": ch["legacy_channel_name"],
+                    "packages_count": len(pkgs),
+                    "packages": [
+                        {
+                            "id": p["id"],
+                            "package_uid": p["package_uid"],
+                            "version": p["version"],
+                            "theme": p["theme"],
+                            "status": p["status"],
+                        }
+                        for p in pkgs
+                    ],
+                    "scripts_available": scripts_avail,
+                    "assets_present": assets_present,
+                    "assets_missing": assets_missing,
+                    "licenses_verified": verified_licenses,
+                    "tts_voice_configured": ch["tts_config"],
+                    "editorial_validation": {
+                        "classification": latest_val["classification"] if latest_val else "NOT_VALIDATED",
+                        "quality_score": latest_val["quality_score"] if latest_val else None,
+                    },
+                    "human_approval_status": {
+                        "approved_packages": len(approved_pkgs),
+                        "pending_review_packages": len(pending_review_pkgs),
+                        "latest_package_status": pkgs[0]["status"] if pkgs else "NO_PACKAGES",
+                    },
+                    "render_capability": {
+                        "ffmpeg_available": ffmpeg_ok,
+                        "can_render_locally": ffmpeg_ok and len(approved_pkgs) > 0 and assets_missing == 0,
+                        "renders_count": len(render_list),
+                        "latest_render": render_list[0] if render_list else None,
+                    },
+                    "blockers": blockers,
+                })
+        return matrix
 
     def update_brand_identity(
         self,

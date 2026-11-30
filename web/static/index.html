@@ -3006,28 +3006,52 @@
       const box = document.getElementById('brands-registry-list');
       if (!box) return;
       try {
-        const res = await fetch('/api/brands');
-        const data = await res.json();
+        const [resBrands, resMatrix] = await Promise.all([
+          fetch('/api/brands'),
+          fetch('/api/brands/readiness-matrix')
+        ]);
+        const data = await resBrands.json();
+        const matrixData = resMatrix.ok ? await resMatrix.json() : { matrix: [] };
+        const matrixByCh = {};
+        (matrixData.matrix || []).forEach(m => { matrixByCh[m.channel_id] = m; });
         const brands = data.brands || [];
-        box.innerHTML = brands.map(b => `
-          <div style="padding:8px; border-bottom:1px solid rgba(255,255,255,0.08);">
+        box.innerHTML = brands.map(b => {
+          const m = matrixByCh[b.channel_id] || {};
+          const tts = m.tts_voice_configured || {};
+          const val = m.editorial_validation || {};
+          const app = m.human_approval_status || {};
+          const rnd = m.render_capability || {};
+          const blockers = m.blockers || [];
+          return `
+          <div style="padding:10px; border-bottom:1px solid rgba(255,255,255,0.08);">
             <strong>Ch${b.channel_id} — Marca: ${b.brand_name}</strong> | Categoria: <code>${b.editorial_category}</code> | Histórico: <small>${b.legacy_channel_name}</small><br>
             <div style="margin:4px 0;">
               Canal YouTube: <span class="badge">${b.channel_exists_on_youtube ? 'CANAL REGISTRADO' : 'NÃO CRIADO'}</span>
               | Estado: <span class="badge">${b.channel_status}</span>
               | OAuth: <span class="badge">${b.oauth_status}</span>
-              | Disponibilidade Handle: <span class="badge">${b.name_availability_status}</span>
+              | Voz TTS: <code>${tts.voice || 'N/D'} (${tts.rate || '+0%'})</code>
+            </div>
+            <div style="margin:4px 0; font-size:0.78rem;">
+              <strong>Prontidão Multicanal:</strong>
+              Pacotes: <b>${m.packages_count ?? 0}</b>
+              | Roteiros: <b>${m.scripts_available ?? 0}</b>
+              | Assets: <b>${m.assets_present ?? 0} presentes / ${m.assets_missing ?? 0} pendentes</b>
+              | Licenças Verificadas: <b>${m.licenses_verified ?? 0}</b>
+              | Validação: <code>${val.classification || 'N/A'}</code>
+              | Aprovação: <code>${app.latest_package_status || 'N/A'}</code>
+              | Renders: <b>${rnd.renders_count ?? 0}</b>
             </div>
             <div>ID: <code>${b.youtube_channel_id || 'Não criado'}</code> | Handle: <code>${b.youtube_handle || '—'}</code> | URL: ${b.youtube_url ? `<a href="${b.youtube_url}" target="_blank">${b.youtube_url}</a>` : '—'}</div>
             <div><small>Paleta: ${(b.branding_config?.color_palette || []).join(', ')} | Tipografia: ${b.branding_config?.typography || ''} | Aprovação Visual: ${b.branding_config?.visual_approval_status || 'PENDING_HUMAN_APPROVAL'}</small></div>
-            <div><small>Próximo passo: ${b.next_step || '—'}</small></div>
+            ${blockers.length ? `<div style="margin-top:4px; color:#f87171; font-size:0.76rem;"><strong>Bloqueios:</strong> ${blockers.join(' • ')}</div>` : ''}
             <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
               <button class="btn btn-sm" onclick="editBrandName(${b.channel_id}, '${(b.brand_name || '').replace(/'/g, "\\'")}')">Editar Marca</button>
               <button class="btn btn-sm" onclick="registerYoutubeChannelPrompt(${b.channel_id})">Registrar Canal Real</button>
               <button class="btn btn-sm" onclick="verifyBrandOAuth(${b.channel_id})">Verificar OAuth</button>
             </div>
-          </div>`).join('');
-      } catch (e) { box.innerText = 'Erro ao carregar marcas.'; }
+          </div>`;
+        }).join('');
+      } catch (e) { box.innerText = 'Erro ao carregar marcas e matriz de prontidão.'; }
     }
     async function editBrandName(chId, currentName) {
       const name = prompt('Novo nome da marca:', currentName);
